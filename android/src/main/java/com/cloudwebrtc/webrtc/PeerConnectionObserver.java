@@ -355,17 +355,31 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
         rtcStatsReport -> handleStatsReport(rtcStatsReport, result));
   }
 
+  // [hoot] Observer のコールバックは signaling スレッドから JNI に戻る。例外を残したまま戻ると
+  // libwebrtc が abort する（jvm.cc HandleException）ため、すべてのコールバックで例外を握る
+  // （Fluxer fork 01d3de4 の safeObserver を参考）
+  private void safeObserver(String name, Runnable body) {
+    try {
+      body.run();
+    } catch (Throwable t) {
+      Log.e(TAG, name + " の処理に失敗しました（アプリは継続します）", t);
+    }
+  }
+
   @Override
   public void onIceCandidate(final IceCandidate candidate) {
+    safeObserver("onIceCandidate", () -> {
     Log.d(TAG, "onIceCandidate");
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "onCandidate");
     params.putMap("candidate", candidateToMap(candidate));
     sendEvent(params);
+    });
   }
 
   @Override
   public void onSelectedCandidatePairChanged(CandidatePairChangeEvent event) {
+    safeObserver("onSelectedCandidatePairChanged", () -> {
     Log.d(TAG, "onSelectedCandidatePairChanged");
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "onSelectedCandidatePairChanged");
@@ -376,19 +390,24 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     candidateParams.putString("reason", event.reason);
     params.putMap("candidate", candidateParams.toMap());
     sendEvent(params);
+    });
   }
 
   @Override
   public void onIceCandidatesRemoved(final IceCandidate[] candidates) {
+    safeObserver("onIceCandidatesRemoved", () -> {
     Log.d(TAG, "onIceCandidatesRemoved");
+    });
   }
 
   @Override
   public void onIceConnectionChange(PeerConnection.IceConnectionState iceConnectionState) {
+    safeObserver("onIceConnectionChange", () -> {
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "iceConnectionState");
     params.putString("state", Utils.iceConnectionStateString(iceConnectionState));
     sendEvent(params);
+    });
   }
 
   @Override
@@ -402,11 +421,13 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onIceGatheringChange(PeerConnection.IceGatheringState iceGatheringState) {
+    safeObserver("onIceGatheringChange", () -> {
     Log.d(TAG, "onIceGatheringChange" + iceGatheringState.name());
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "iceGatheringState");
     params.putString("state", Utils.iceGatheringStateString(iceGatheringState));
     sendEvent(params);
+    });
   }
 
   private String getUIDForStream(MediaStream mediaStream) {
@@ -423,6 +444,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onAddStream(MediaStream mediaStream) {
+    safeObserver("onAddStream", () -> {
     String streamUID = null;
     String streamId = mediaStream.getId();
     // The native WebRTC implementation has a special concept of a default
@@ -487,6 +509,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     params.putArray("videoTracks", videoTracks.toArrayList());
 
     sendEvent(params);
+    });
   }
 
   void sendEvent(ConstraintsMap event) {
@@ -497,6 +520,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onRemoveStream(MediaStream mediaStream) {
+    safeObserver("onRemoveStream", () -> {
 
     String streamId = mediaStream.getId();
 
@@ -511,6 +535,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     params.putString("event", "onRemoveStream");
     params.putString("streamId", streamId);
     sendEvent(params);
+    });
   }
 
   /**
@@ -535,25 +560,19 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   @Override
   public void onTrack(RtpTransceiver transceiver) {
     // [hoot] onTrack も signaling スレッドの JNI コールバックなので、例外を外に出さない
-    try {
+    safeObserver("onTrack", () -> {
       RtpReceiver receiver = transceiver.getReceiver();
       if (receiver != null) {
         receivingTransceivers.put(receiver.id(), transceiver);
       }
-    } catch (RuntimeException e) {
-      Log.e(TAG, "onTrack の処理に失敗しました（アプリは継続します）", e);
-    }
+    });
   }
 
   @Override
   public void onAddTrack(RtpReceiver receiver, MediaStream[] mediaStreams) {
     // Runs on the signaling thread: an exception escaping here aborts the
     // whole app from JNI, so it is logged instead.
-    try {
-      handleAddTrack(receiver, mediaStreams);
-    } catch (RuntimeException e) {
-      Log.e(TAG, "onAddTrack の処理に失敗しました（アプリは継続します）", e);
-    }
+    safeObserver("onAddTrack", () -> handleAddTrack(receiver, mediaStreams));
   }
 
   private void handleAddTrack(RtpReceiver receiver, MediaStream[] mediaStreams) {
@@ -643,39 +662,86 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   @Override
   public void onRemoveTrack(RtpReceiver rtpReceiver) {
     // Same as onAddTrack: never let an exception reach JNI.
-    try {
-      handleRemoveTrack(rtpReceiver);
-    } catch (RuntimeException e) {
-      Log.e(TAG, "onRemoveTrack の処理に失敗しました（アプリは継続します）", e);
-    }
+    safeObserver("onRemoveTrack", () -> handleRemoveTrack(rtpReceiver));
   }
 
   private void handleRemoveTrack(RtpReceiver rtpReceiver) {
     Log.d(TAG, "onRemoveTrack");
-    receivingTransceivers.remove(rtpReceiver.id());
-
-    MediaStreamTrack track = rtpReceiver.track();
-    String trackId = track.id();
-    MediaStreamTrack registered = remoteTracksByReceiver.remove(rtpReceiver.id());
-    if (registered != null) {
-      remoteTracks.remove(trackId, registered);
+    if (rtpReceiver == null) {
+      return;
     }
+
+    // [hoot] receiver やトラックが破棄済みでも onRemoveTrack を Dart へ届ける（Fluxer fork 01d3de4 を参考）。
+    // 以前は track() / id() の例外で通知ごと失われ、Dart 側に破棄済みのリモートトラックが残っていた
+    String receiverId = null;
+    try {
+      receiverId = rtpReceiver.id();
+    } catch (IllegalStateException e) {
+      Log.w(TAG, "onRemoveTrack: receiver が破棄済みです", e);
+    }
+    if (receiverId != null) {
+      receivingTransceivers.remove(receiverId);
+    }
+
+    MediaStreamTrack track = null;
+    try {
+      track = rtpReceiver.track();
+    } catch (IllegalStateException e) {
+      Log.w(TAG, "onRemoveTrack: receiver からトラックを取得できません", e);
+    }
+    String trackId = null;
+    if (track != null) {
+      try {
+        trackId = track.id();
+      } catch (IllegalStateException e) {
+        Log.w(TAG, "onRemoveTrack: トラックが破棄済みです", e);
+      }
+    }
+
+    // onAddTrack で登録したトラックを外す。trackId が取れなかったときは登録側の id を使う
+    MediaStreamTrack registered =
+        receiverId != null ? remoteTracksByReceiver.remove(receiverId) : null;
+    if (registered != null) {
+      if (trackId == null) {
+        try {
+          trackId = registered.id();
+        } catch (IllegalStateException e) {
+          Log.w(TAG, "onRemoveTrack: 登録済みトラックが破棄済みです", e);
+        }
+      }
+      if (trackId != null) {
+        remoteTracks.remove(trackId, registered);
+      }
+    }
+    // Dart は trackId を非nullの String として読むため、取れなければ通知しない
+    if (trackId == null) {
+      Log.w(TAG, "onRemoveTrack: trackId が取れないため通知を省略します");
+      return;
+    }
+
     ConstraintsMap trackInfo = new ConstraintsMap();
     trackInfo.putString("id", trackId);
-    trackInfo.putString("label", track.kind());
-    trackInfo.putString("kind", track.kind());
-    trackInfo.putBoolean("enabled", track.enabled());
-    trackInfo.putString("readyState", track.state().toString());
+    if (track != null) {
+      try {
+        trackInfo.putString("label", track.kind());
+        trackInfo.putString("kind", track.kind());
+        trackInfo.putBoolean("enabled", track.enabled());
+        trackInfo.putString("readyState", track.state().toString());
+      } catch (IllegalStateException e) {
+        Log.w(TAG, "onRemoveTrack: トラックの情報を取得できません", e);
+      }
+    }
     trackInfo.putBoolean("remote", true);
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "onRemoveTrack");
-    params.putString("trackId", track.id());
+    params.putString("trackId", trackId);
     params.putMap("track", trackInfo.toMap());
     sendEvent(params);
   }
 
   @Override
   public void onDataChannel(DataChannel dataChannel) {
+    safeObserver("onDataChannel", () -> {
     String flutterId = getNextDataChannelUUID();
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "didOpenDataChannel");
@@ -687,6 +753,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     registerDataChannelObserver(flutterId, dataChannel);
 
     sendEvent(params);
+    });
   }
 
   private void registerDataChannelObserver(String dcId, DataChannel dataChannel) {
@@ -699,26 +766,32 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onRenegotiationNeeded() {
+    safeObserver("onRenegotiationNeeded", () -> {
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "onRenegotiationNeeded");
     sendEvent(params);
+    });
   }
 
   @Override
   public void onSignalingChange(PeerConnection.SignalingState signalingState) {
+    safeObserver("onSignalingChange", () -> {
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "signalingState");
     params.putString("state", Utils.signalingStateString(signalingState));
     sendEvent(params);
+    });
   }
 
   @Override
   public void onConnectionChange(PeerConnection.PeerConnectionState connectionState) {
+    safeObserver("onConnectionChange", () -> {
     Log.d(TAG, "onConnectionChange" + connectionState.name());
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "peerConnectionState");
     params.putString("state", Utils.connectionStateString(connectionState));
     sendEvent(params);
+    });
   }
 
   @Nullable
