@@ -11,8 +11,10 @@ import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.twilio.audioswitch.AbstractAudioSwitch;
 import com.twilio.audioswitch.AudioDevice;
 import com.twilio.audioswitch.AudioSwitch;
+import com.twilio.audioswitch.CommDeviceAudioSwitch;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -52,7 +54,7 @@ public class AudioSwitchManager {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     @Nullable
-    private AudioSwitch audioSwitch;
+    private AbstractAudioSwitch audioSwitch;
 
     /**
      * When false, FlutterWebRTC will not create AudioSwitch or mutate Android audio mode,
@@ -157,19 +159,39 @@ public class AudioSwitchManager {
         preferredDeviceList.add(AudioDevice.Earpiece.class);
     }
 
-    @Nullable
-    private AudioSwitch getOrCreateAudioSwitch() {
-        if (!audioSessionManagementEnabled) {
-            return null;
-        }
-
-        if (audioSwitch == null) {
-            audioSwitch = new AudioSwitch(
+    /**
+     * hoot: Android 12（API 31）以上では setCommunicationDevice で出力先を選ぶ CommDeviceAudioSwitch を使う。
+     * AudioSwitch は A2DP と SCO を区別せず、Bluetooth をつないだ直後に A2DP だけが見えた時点で
+     * 「Bluetooth を選択済み」にして startBluetoothSco() を1回だけ呼ぶ。通話用の接続（SCO）が
+     * 少し遅れて使えるようになっても同じ機器とみなして選び直さないため、受話口から鳴り続けることがあった。
+     * CommDeviceAudioSwitch は通話に使える機器の一覧だけを見るので、SCO が使えるようになった時点で選ばれる。
+     */
+    @NonNull
+    private AbstractAudioSwitch createAudioSwitch() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return new CommDeviceAudioSwitch(
                     context,
                     loggingEnabled,
                     audioFocusChangeListener,
                     preferredDeviceList
             );
+        }
+        return new AudioSwitch(
+                context,
+                loggingEnabled,
+                audioFocusChangeListener,
+                preferredDeviceList
+        );
+    }
+
+    @Nullable
+    private AbstractAudioSwitch getOrCreateAudioSwitch() {
+        if (!audioSessionManagementEnabled) {
+            return null;
+        }
+
+        if (audioSwitch == null) {
+            audioSwitch = createAudioSwitch();
             audioSwitch.setManageAudioFocus(manageAudioFocus);
             audioSwitch.setFocusMode(focusMode);
             audioSwitch.setAudioMode(audioMode);
@@ -189,7 +211,7 @@ public class AudioSwitchManager {
         }
         handler.removeCallbacksAndMessages(null);
         handler.postAtFrontOfQueue(() -> {
-            AudioSwitch audioSwitch = getOrCreateAudioSwitch();
+            AbstractAudioSwitch audioSwitch = getOrCreateAudioSwitch();
             if (audioSwitch != null && !isActive) {
                 audioSwitch.activate();
                 isActive = true;
@@ -219,13 +241,13 @@ public class AudioSwitchManager {
 
     @Nullable
     public AudioDevice selectedAudioDevice() {
-        AudioSwitch audioSwitch = getOrCreateAudioSwitch();
+        AbstractAudioSwitch audioSwitch = getOrCreateAudioSwitch();
         return audioSwitch == null ? null : audioSwitch.getSelectedAudioDevice();
     }
 
     @NonNull
     public List<AudioDevice> availableAudioDevices() {
-        AudioSwitch audioSwitch = getOrCreateAudioSwitch();
+        AbstractAudioSwitch audioSwitch = getOrCreateAudioSwitch();
         return audioSwitch == null ? new ArrayList<>() : audioSwitch.getAvailableAudioDevices();
     }
 
@@ -235,7 +257,7 @@ public class AudioSwitchManager {
         }
 
         handler.post(() -> {
-            AudioSwitch audioSwitch = getOrCreateAudioSwitch();
+            AbstractAudioSwitch audioSwitch = getOrCreateAudioSwitch();
             if (audioSwitch == null) {
                 return;
             }
@@ -270,7 +292,7 @@ public class AudioSwitchManager {
             preferredDeviceList.add(AudioDevice.Speakerphone.class);
         }
         handler.post(() -> {
-            AudioSwitch audioSwitch = getOrCreateAudioSwitch();
+            AbstractAudioSwitch audioSwitch = getOrCreateAudioSwitch();
             if (audioSwitch != null) {
                 audioSwitch.setPreferredDeviceList(preferredDeviceList);
             }
@@ -304,7 +326,7 @@ public class AudioSwitchManager {
                 selectAudioOutput(audioDevice.getClass());
             } else {
                 handler.post(() -> {
-                    AudioSwitch audioSwitch = getOrCreateAudioSwitch();
+                    AbstractAudioSwitch audioSwitch = getOrCreateAudioSwitch();
                     if (audioSwitch != null) {
                         audioSwitch.selectDevice(null);
                     }
