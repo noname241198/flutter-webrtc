@@ -521,15 +521,30 @@ public class GetUserMediaImpl {
                                 resultError("screenRequestPermissions", "User didn't give permission to capture the screen.", result);
                                 return;
                             }
-                            getDisplayMedia(result, mediaStream, mediaProjectionData);
+                            getDisplayMedia(constraints, result, mediaStream, mediaProjectionData);
                         }
                     });
         } else {
-            getDisplayMedia(result, mediaStream, mediaProjectionData);
+            getDisplayMedia(constraints, result, mediaStream, mediaProjectionData);
         }
     }
 
-    private void getDisplayMedia(final Result result, final MediaStream mediaStream, final Intent mediaProjectionData) {
+    /**
+     * video.contentHint == "motion" treats the screen like a camera, so that WebRTC may lower the
+     * resolution to keep the frame rate. By default screen content is never scaled down.
+     */
+    private static boolean prefersMotion(ConstraintsMap constraints) {
+        if (constraints == null || !constraints.hasKey("video")
+                || constraints.getType("video") != ObjectType.Map) {
+            return false;
+        }
+        final ConstraintsMap video = constraints.getMap("video");
+        return video.hasKey("contentHint")
+                && video.getType("contentHint") == ObjectType.String
+                && "motion".equals(video.getString("contentHint"));
+    }
+
+    private void getDisplayMedia(final ConstraintsMap constraints, final Result result, final MediaStream mediaStream, final Intent mediaProjectionData) {
         /* Create ScreenCapture */
         VideoTrack displayTrack = null;
         VideoCapturer videoCapturer = null;
@@ -543,6 +558,8 @@ public class GetUserMediaImpl {
                                 // After Huawei P30 and Android 10 version test, the onstop method is called, which will not affect the next process,
                                 // and there is no need to call the resulterror method
                                 //resultError("MediaProjection.Callback()", "User revoked permission to capture the screen.", result);
+                                final Runnable listener = FlutterWebRTCPlugin.screenCaptureStopListener;
+                                if (listener != null) listener.run();
                             }
                         });
         if (videoCapturer == null) {
@@ -551,7 +568,7 @@ public class GetUserMediaImpl {
         }
 
         PeerConnectionFactory pcFactory = stateProvider.getPeerConnectionFactory();
-        VideoSource videoSource = pcFactory.createVideoSource(true);
+        VideoSource videoSource = pcFactory.createVideoSource(!prefersMotion(constraints));
 
         String threadName = Thread.currentThread().getName() + "_texture_screen_thread";
         SurfaceTextureHelper surfaceTextureHelper =

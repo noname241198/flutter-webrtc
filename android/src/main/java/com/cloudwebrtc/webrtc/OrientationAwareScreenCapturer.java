@@ -47,6 +47,23 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
     private WindowManager windowManager;
     private boolean isPortrait;
 
+    /** A still screen produces no frames, so a viewer who joins later would see nothing. */
+    private static final long REPEAT_INTERVAL_MS = 1000;
+    /** Only used on the SurfaceTextureHelper thread. */
+    private long lastFrameTimestampNs = 0;
+    private final Runnable repeatLastFrame = new Runnable() {
+        @Override
+        public void run() {
+            if (isDisposed || isStopped) return;
+            final long idleMs = (System.nanoTime() - lastFrameTimestampNs) / 1_000_000;
+            // Nothing to repeat until the first frame has arrived.
+            if (lastFrameTimestampNs != 0 && idleMs >= REPEAT_INTERVAL_MS) {
+                surfaceTextureHelper.forceFrame();
+            }
+            surfaceTextureHelper.getHandler().postDelayed(this, REPEAT_INTERVAL_MS);
+        }
+    };
+
     /**
      * Constructs a new Screen Capturer.
      *
@@ -76,7 +93,15 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
         if (newW != this.oldWidth || newH != this.oldHeight) {
             changeCaptureFormat(newW, newH, 15);
         }
-        capturerObserver.onFrameCaptured(frame);
+        if (frame.getTimestampNs() > lastFrameTimestampNs) {
+            lastFrameTimestampNs = frame.getTimestampNs();
+            capturerObserver.onFrameCaptured(frame);
+        } else {
+            // A repeated frame keeps its old timestamp, and WebRTC drops frames that do not advance.
+            lastFrameTimestampNs = System.nanoTime();
+            capturerObserver.onFrameCaptured(
+                    new VideoFrame(frame.getBuffer(), frame.getRotation(), lastFrameTimestampNs));
+        }
     }
 
     private boolean isDeviceOrientationPortrait() {
@@ -137,6 +162,7 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
         createVirtualDisplay();
         capturerObserver.onCapturerStarted(true);
         surfaceTextureHelper.startListening(this);
+        surfaceTextureHelper.getHandler().postDelayed(repeatLastFrame, REPEAT_INTERVAL_MS);
     }
 
     @Override
@@ -150,6 +176,7 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
         ThreadUtils.invokeAtFrontUninterruptibly(surfaceTextureHelper.getHandler(), new Runnable() {
             @Override
             public void run() {
+                surfaceTextureHelper.getHandler().removeCallbacks(repeatLastFrame);
                 surfaceTextureHelper.stopListening();
                 capturerObserver.onCapturerStopped();
                 if (virtualDisplay != null) {

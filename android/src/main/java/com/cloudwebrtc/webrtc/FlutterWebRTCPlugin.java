@@ -57,6 +57,13 @@ public class FlutterWebRTCPlugin implements FlutterPlugin, ActivityAware, EventC
 
     public static FlutterWebRTCPlugin sharedSingleton;
 
+    /**
+     * Called when a screen capture ends without the app asking for it: the user stopped it from the
+     * system UI, or the device was locked. Runs on the capture thread.
+     */
+    @Nullable
+    public static volatile Runnable screenCaptureStopListener;
+
     public AudioProcessingController getAudioProcessingController() {
         return methodCallHandler.audioProcessingController;
     }
